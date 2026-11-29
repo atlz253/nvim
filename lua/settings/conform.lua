@@ -4,5 +4,6 @@ require("conform").setup({
     toml = { "taplo" },
     json = { "prettier" },
     jsonc = { "prettier" },
+    html = { "superhtml" },
   },
 })

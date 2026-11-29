@@ -10,6 +10,8 @@ local packages = {
   -- поддержка языка JavaScript
   "tsc",
   "prettier",
+  -- поддержка HTML
+  "superhtml",
 }
 
 local registry = require("mason-registry")
