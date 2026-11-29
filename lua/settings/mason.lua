@@ -8,17 +8,19 @@ local packages = {
   -- поддержка языка toml
   "taplo",
   -- поддержка языка JavaScript
-  "prettier"
+  "tsc",
+  "prettier",
 }
 
 local registry = require("mason-registry")
 
 registry.refresh(function()
   for _, name in ipairs(packages) do
-    local package = registry.get_package(name)
-
-    if not package:is_installed() and not package:is_installing() then
-      package:install()
+    if registry.has_package(name) then
+      local package = registry.get_package(name)
+      if not package:is_installed() and not package:is_installing() then
+        package:install()
+      end
     end
   end
 end)
