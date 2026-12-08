@@ -1,5 +1,7 @@
 local M = {}
 local api = vim.api
+local git_panel = require("git_panel")
+local git_diff_view = require("git_diff_view")
 local left_bar = "%!v:lua.require'workspace'.sidebar_bar()"
 local right_bar = "%!v:lua.require'workspace'.file_bar()"
 
@@ -11,8 +13,28 @@ local function is_file(buf)
   return vim.bo[buf].buftype == "" and vim.bo[buf].buflisted
 end
 
-local function file_buffers()
-  return vim.tbl_filter(is_file, api.nvim_list_bufs())
+local function diff_tab(tab)
+  local diff = vim.t[tab].workspace_diff
+  if diff and api.nvim_buf_is_loaded(diff.buf) then
+    return diff
+  end
+end
+
+local function tab_buffers(tab)
+  local buffers = vim.tbl_filter(is_file, api.nvim_list_bufs())
+  local diff = diff_tab(tab)
+  if diff then
+    buffers[#buffers + 1] = diff.buf
+  end
+  return buffers
+end
+
+local function is_tab_buffer(buf, tab)
+  if is_file(buf) then
+    return true
+  end
+  local diff = diff_tab(tab)
+  return diff and buf == diff.buf
 end
 
 local function is_editor(win, tab)
@@ -20,7 +42,7 @@ local function is_editor(win, tab)
     and api.nvim_win_is_valid(win)
     and api.nvim_win_get_tabpage(win) == tab
     and api.nvim_win_get_config(win).relative == ""
-    and is_file(api.nvim_win_get_buf(win))
+    and is_tab_buffer(api.nvim_win_get_buf(win), tab)
 end
 
 local function is_git(win)
@@ -28,7 +50,7 @@ local function is_git(win)
     return false
   end
   local buf = api.nvim_win_get_buf(win)
-  return vim.bo[buf].filetype == "fugitive" and vim.b[buf].fugitive_type == "index"
+  return vim.bo[buf].filetype == "git-changes"
 end
 
 local function editor(tab)
@@ -119,26 +141,19 @@ local function show_sidebar(mode)
     return
   end
 
-  local cwd
+  local root
   if mode == "git" then
-    cwd = vim.fn.getcwd(api.nvim_win_get_number(right), api.nvim_tabpage_get_number(tab))
-    local started, git = pcall(
-      vim.system,
-      { "git", "-C", cwd, "rev-parse", "--is-inside-work-tree" },
-      { text = true }
-    )
-    if not started then
-      vim.notify(tostring(git), vim.log.levels.WARN)
-      return
-    end
-    local result = git:wait()
-    if result.code ~= 0 or vim.trim(result.stdout) ~= "true" then
+    local cwd = vim.fn.getcwd(api.nvim_win_get_number(right), api.nvim_tabpage_get_number(tab))
+    local ok, result = pcall(git_panel.root, cwd)
+    if not ok or not result then
       vim.notify(
-        "Git-статус недоступен вне рабочего дерева Git",
+        ok and "Git-статус недоступен вне рабочего дерева Git"
+          or tostring(result),
         vim.log.levels.INFO
       )
       return
     end
+    root = result
   end
 
   local workspace = state(tab)
@@ -158,11 +173,8 @@ local function show_sidebar(mode)
 
     if mode == "git" then
       local slot = open_slot(workspace.width or 30, true)
-      local opened, failure = pcall(function()
-        vim.cmd.lcd({ args = { cwd } })
-        vim.cmd.Git("++curwin")
-      end)
-      if opened and is_git(slot) then
+      local opened, failure = pcall(git_panel.open, slot, root)
+      if opened then
         left = slot
         workspace.git = slot
       else
@@ -171,10 +183,7 @@ local function show_sidebar(mode)
         end
         api.nvim_set_current_win(right)
         left = open_explorer(tree, workspace.width)
-        vim.notify(
-          tostring(failure or "Статус Fugitive уже открыт в другом окне"),
-          vim.log.levels.WARN
-        )
+        vim.notify(tostring(failure), vim.log.levels.WARN)
       end
     else
       workspace.git = nil
@@ -236,11 +245,18 @@ end
 
 function M.file_bar()
   local win = vim.g.statusline_winid
+  local tabpage = api.nvim_win_get_tabpage(win)
+  local diff = diff_tab(tabpage)
   local current = api.nvim_win_get_buf(win)
   local tabs, counts = {}, {}
-  for _, buf in ipairs(file_buffers()) do
+  for _, buf in ipairs(tab_buffers(tabpage)) do
     local path = api.nvim_buf_get_name(buf)
-    local name = path == "" and "[Без имени]" or vim.fs.basename(path)
+    local name
+    if diff and buf == diff.buf then
+      name = "Diff: " .. vim.fs.basename(diff.path)
+    else
+      name = path == "" and "[Без имени]" or vim.fs.basename(path)
+    end
     tabs[#tabs + 1] = { buf = buf, path = path, name = name }
     counts[name] = (counts[name] or 0) + 1
   end
@@ -292,7 +308,86 @@ function M.file_bar()
 end
 
 local function select_buffer(buf)
+  local tab = api.nvim_get_current_tabpage()
+  local diff = diff_tab(tab)
+  local previous = api.nvim_get_current_buf()
+  if diff and buf == diff.buf and is_file(previous) then
+    diff.previous[tostring(api.nvim_get_current_win())] = {
+      buf = previous,
+      view = vim.fn.winsaveview(),
+    }
+    vim.t[tab].workspace_diff = diff
+  end
   vim.cmd.buffer({ args = { tostring(buf) }, mods = { hide = true } })
+  if diff and buf == diff.buf then
+    git_diff_view.render(buf)
+  end
+end
+
+local function close_diff(tab, diff)
+  local windows = vim.fn.win_findbuf(diff.buf)
+  for _, win in ipairs(windows) do
+    if vim.wo[win].winfixbuf then
+      vim.notify("Буфер закреплён в окне (winfixbuf)", vim.log.levels.WARN)
+      return
+    end
+  end
+  for _, win in ipairs(windows) do
+    api.nvim_win_call(win, function()
+      local previous = diff.previous[tostring(win)]
+      if previous and api.nvim_buf_is_valid(previous.buf) and is_file(previous.buf) then
+        select_buffer(previous.buf)
+        vim.fn.winrestview(previous.view)
+      else
+        local replacement = vim.iter(api.nvim_list_bufs()):find(is_file)
+          or api.nvim_create_buf(true, false)
+        select_buffer(replacement)
+      end
+    end)
+  end
+  vim.t[tab].workspace_diff = nil
+  api.nvim_buf_delete(diff.buf, {})
+  vim.cmd("redrawstatus!")
+end
+
+function M.close_matching_diff(tab, root, path, staged)
+  local diff = diff_tab(tab)
+  if diff and diff.root == root and diff.path == path and diff.staged == staged then
+    close_diff(tab, diff)
+    return true
+  end
+end
+
+function M.open_diff(tab, root, path, staged, contents)
+  local win = editor(tab)
+  if not win then
+    return
+  end
+  local diff = diff_tab(tab)
+  if vim.wo[win].winfixbuf and (not diff or api.nvim_win_get_buf(win) ~= diff.buf) then
+    vim.notify("Буфер закреплён в окне (winfixbuf)", vim.log.levels.WARN)
+    return
+  end
+  if not diff then
+    local buf = api.nvim_create_buf(false, true)
+    vim.bo[buf].bufhidden = "hide"
+    vim.bo[buf].filetype = "git-changes-diff"
+    diff = { buf = buf, previous = {} }
+  end
+  diff.root, diff.path, diff.staged = root, path, staged
+  vim.t[tab].workspace_diff = diff
+  git_diff_view.set(
+    diff.buf,
+    contents.old,
+    contents.new,
+    staged and "HEAD" or "Индекс",
+    staged and "Индекс" or "Рабочий файл"
+  )
+  api.nvim_win_call(win, function()
+    select_buffer(diff.buf)
+    api.nvim_win_set_cursor(win, { 1, 0 })
+  end)
+  vim.cmd("redrawstatus!")
 end
 
 function M.click_file(buf, _, button)
@@ -302,7 +397,7 @@ function M.click_file(buf, _, button)
   local win = vim.fn.getmousepos().winid
   local tab = api.nvim_get_current_tabpage()
   vim.schedule(function()
-    if is_editor(win, tab) and api.nvim_buf_is_valid(buf) and is_file(buf) then
+    if is_editor(win, tab) and api.nvim_buf_is_valid(buf) and is_tab_buffer(buf, tab) then
       api.nvim_set_current_win(win)
       select_buffer(buf)
     end
@@ -330,7 +425,7 @@ function M.cycle_tab(forward)
   if win == left then
     show_sidebar(active == "explorer" and "git" or "explorer")
   elseif is_editor(win, tab) then
-    local buffers = file_buffers()
+    local buffers = tab_buffers(tab)
     if #buffers > 1 then
       local index = vim.fn.index(buffers, api.nvim_win_get_buf(win))
       local step = forward and 1 or -1
@@ -350,7 +445,7 @@ function M.select_tab(index)
       show_sidebar(mode)
     end
   elseif is_editor(win, tab) then
-    local buf = file_buffers()[index]
+    local buf = tab_buffers(tab)[index]
     if buf and buf ~= api.nvim_win_get_buf(win) then
       select_buffer(buf)
     end
@@ -358,7 +453,8 @@ function M.select_tab(index)
 end
 
 function M.close_tab(force)
-  if not is_editor(api.nvim_get_current_win(), api.nvim_get_current_tabpage()) then
+  local tab = api.nvim_get_current_tabpage()
+  if not is_editor(api.nvim_get_current_win(), tab) then
     vim.notify(
       "Выберите файловую вкладку в редакторе",
       vim.log.levels.INFO
@@ -366,6 +462,11 @@ function M.close_tab(force)
     return
   end
   local buf = api.nvim_get_current_buf()
+  local diff = diff_tab(tab)
+  if diff and diff.buf == buf then
+    close_diff(tab, diff)
+    return
+  end
   if vim.bo[buf].modified and not force then
     vim.notify(
       "Сохраните изменения перед закрытием вкладки",
@@ -401,6 +502,16 @@ end
 function M.setup()
   local group = api.nvim_create_augroup("WorkspacePanels", { clear = true })
   local tree_api = require("nvim-tree.api")
+  git_panel.setup()
+  api.nvim_create_autocmd("WinResized", {
+    group = group,
+    callback = function()
+      local diff = diff_tab(api.nvim_get_current_tabpage())
+      if diff then
+        git_diff_view.render(diff.buf)
+      end
+    end,
+  })
   api.nvim_create_autocmd({ "WinEnter", "BufEnter", "BufWinEnter" }, {
     group = group,
     callback = function()
